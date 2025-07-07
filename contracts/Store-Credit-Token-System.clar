@@ -283,7 +283,7 @@
     })
 )
 
-(define-read-only (is-credit-expired
+(define-read-only (is-vendor-credit-expired
         (vendor principal)
         (holder principal)
     )
@@ -330,4 +330,364 @@
         vendor: vendor,
         holder: holder,
     })
+)
+(define-constant ERR_EXPIRED_CREDITS (err u109))
+(define-constant ERR_INVALID_EXPIRATION (err u110))
+(define-constant ERR_NOT_AUTHORIZED (err u111))
+
+(define-data-var contract-owner principal tx-sender)
+(define-data-var default-expiration-blocks uint u144000)
+
+(define-map credit-expiration
+    {
+        user: principal,
+        credit-id: uint,
+    }
+    {
+        expiration-block: uint,
+        amount: uint,
+    }
+)
+
+(define-map user-credit-counter
+    principal
+    uint
+)
+
+(define-public (issue-expiring-credit
+        (recipient principal)
+        (amount uint)
+        (expiration-blocks uint)
+    )
+    (let (
+            (current-block stacks-block-height)
+            (expiration-block (+ current-block expiration-blocks))
+            (credit-counter (default-to u0 (map-get? user-credit-counter recipient)))
+            (new-credit-id (+ credit-counter u1))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_NOT_AUTHORIZED)
+        (asserts! (> expiration-blocks u0) ERR_INVALID_EXPIRATION)
+        (asserts! (> amount u0) ERR_INVALID_EXPIRATION)
+        (map-set credit-expiration {
+            user: recipient,
+            credit-id: new-credit-id,
+        } {
+            expiration-block: expiration-block,
+            amount: amount,
+        })
+        (map-set user-credit-counter recipient new-credit-id)
+        (ok new-credit-id)
+    )
+)
+
+(define-public (use-expiring-credit
+        (credit-id uint)
+        (amount-to-use uint)
+    )
+    (let (
+            (credit-key {
+                user: tx-sender,
+                credit-id: credit-id,
+            })
+            (credit-data (unwrap! (map-get? credit-expiration credit-key)
+                ERR_INVALID_EXPIRATION
+            ))
+            (current-amount (get amount credit-data))
+            (expiration-block (get expiration-block credit-data))
+        )
+        (asserts! (>= stacks-block-height expiration-block) ERR_EXPIRED_CREDITS)
+        (asserts! (>= current-amount amount-to-use) ERR_INVALID_EXPIRATION)
+        (if (is-eq current-amount amount-to-use)
+            (map-delete credit-expiration credit-key)
+            (map-set credit-expiration credit-key {
+                expiration-block: expiration-block,
+                amount: (- current-amount amount-to-use),
+            })
+        )
+        (ok amount-to-use)
+    )
+)
+
+(define-public (cleanup-expired-credits
+        (user principal)
+        (credit-id uint)
+    )
+    (let (
+            (credit-key {
+                user: user,
+                credit-id: credit-id,
+            })
+            (credit-data (unwrap! (map-get? credit-expiration credit-key)
+                ERR_INVALID_EXPIRATION
+            ))
+            (expiration-block (get expiration-block credit-data))
+        )
+        (asserts! (< expiration-block stacks-block-height) ERR_INVALID_EXPIRATION)
+        (map-delete credit-expiration credit-key)
+        (ok true)
+    )
+)
+
+(define-read-only (get-credit-info
+        (user principal)
+        (credit-id uint)
+    )
+    (map-get? credit-expiration {
+        user: user,
+        credit-id: credit-id,
+    })
+)
+
+(define-read-only (is-credit-expired
+        (user principal)
+        (credit-id uint)
+    )
+    (match (map-get? credit-expiration {
+        user: user,
+        credit-id: credit-id,
+    })
+        credit-data (< (get expiration-block credit-data) stacks-block-height)
+        false
+    )
+)
+
+(define-public (set-default-expiration (blocks uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_NOT_AUTHORIZED)
+        (asserts! (> blocks u0) ERR_INVALID_EXPIRATION)
+        (var-set default-expiration-blocks blocks)
+        (ok true)
+    )
+)
+
+(define-read-only (get-default-expiration)
+    (var-get default-expiration-blocks)
+)
+(define-constant ERR_MERCHANT_NOT_FOUND (err u200))
+(define-constant ERR_INSUFFICIENT_CREDITS (err u201))
+(define-constant ERR_INVALID_EXCHANGE_RATE (err u202))
+(define-constant ERR_NOT_MERCHANT_OWNER (err u203))
+(define-constant ERR_MERCHANT_ALREADY_EXISTS (err u204))
+
+(define-data-var platform-owner principal tx-sender)
+
+(define-map merchants
+    principal
+    {
+        name: (string-ascii 50),
+        active: bool,
+        total-credits-issued: uint,
+        total-credits-redeemed: uint,
+    }
+)
+
+(define-map merchant-credits
+    {
+        merchant: principal,
+        user: principal,
+    }
+    uint
+)
+
+(define-map exchange-rates
+    {
+        from-merchant: principal,
+        to-merchant: principal,
+    }
+    uint
+)
+
+(define-map merchant-balances
+    principal
+    uint
+)
+
+(define-public (register-merchant
+        (merchant principal)
+        (name (string-ascii 50))
+    )
+    (begin
+        (asserts! (is-eq tx-sender (var-get platform-owner))
+            ERR_NOT_MERCHANT_OWNER
+        )
+        (asserts! (is-none (map-get? merchants merchant))
+            ERR_MERCHANT_ALREADY_EXISTS
+        )
+        (map-set merchants merchant {
+            name: name,
+            active: true,
+            total-credits-issued: u0,
+            total-credits-redeemed: u0,
+        })
+        (map-set merchant-balances merchant u0)
+        (ok true)
+    )
+)
+
+(define-public (issue-merchant-credits
+        (user principal)
+        (amount uint)
+    )
+    (let (
+            (merchant-data (unwrap! (map-get? merchants tx-sender) ERR_MERCHANT_NOT_FOUND))
+            (current-credits (default-to u0
+                (map-get? merchant-credits {
+                    merchant: tx-sender,
+                    user: user,
+                })
+            ))
+            (new-total-issued (+ (get total-credits-issued merchant-data) amount))
+        )
+        (asserts! (get active merchant-data) ERR_MERCHANT_NOT_FOUND)
+        (asserts! (> amount u0) ERR_INSUFFICIENT_CREDITS)
+        (map-set merchant-credits {
+            merchant: tx-sender,
+            user: user,
+        }
+            (+ current-credits amount)
+        )
+        (map-set merchants tx-sender
+            (merge merchant-data { total-credits-issued: new-total-issued })
+        )
+        (ok amount)
+    )
+)
+
+(define-public (exchange-credits
+        (from-merchant principal)
+        (to-merchant principal)
+        (amount uint)
+    )
+    (let (
+            (user-credits (default-to u0
+                (map-get? merchant-credits {
+                    merchant: from-merchant,
+                    user: tx-sender,
+                })
+            ))
+            (exchange-rate (default-to u100
+                (map-get? exchange-rates {
+                    from-merchant: from-merchant,
+                    to-merchant: to-merchant,
+                })
+            ))
+            (exchanged-amount (/ (* amount exchange-rate) u100))
+            (current-to-credits (default-to u0
+                (map-get? merchant-credits {
+                    merchant: to-merchant,
+                    user: tx-sender,
+                })
+            ))
+        )
+        (asserts! (is-some (map-get? merchants from-merchant))
+            ERR_MERCHANT_NOT_FOUND
+        )
+        (asserts! (is-some (map-get? merchants to-merchant))
+            ERR_MERCHANT_NOT_FOUND
+        )
+        (asserts! (>= user-credits amount) ERR_INSUFFICIENT_CREDITS)
+        (asserts! (> exchange-rate u0) ERR_INVALID_EXCHANGE_RATE)
+        (map-set merchant-credits {
+            merchant: from-merchant,
+            user: tx-sender,
+        }
+            (- user-credits amount)
+        )
+        (map-set merchant-credits {
+            merchant: to-merchant,
+            user: tx-sender,
+        }
+            (+ current-to-credits exchanged-amount)
+        )
+        (ok exchanged-amount)
+    )
+)
+
+(define-public (redeem-credits
+        (merchant principal)
+        (amount uint)
+    )
+    (let (
+            (merchant-data (unwrap! (map-get? merchants merchant) ERR_MERCHANT_NOT_FOUND))
+            (user-credits (default-to u0
+                (map-get? merchant-credits {
+                    merchant: merchant,
+                    user: tx-sender,
+                })
+            ))
+            (new-total-redeemed (+ (get total-credits-redeemed merchant-data) amount))
+        )
+        (asserts! (get active merchant-data) ERR_MERCHANT_NOT_FOUND)
+        (asserts! (>= user-credits amount) ERR_INSUFFICIENT_CREDITS)
+        (map-set merchant-credits {
+            merchant: merchant,
+            user: tx-sender,
+        }
+            (- user-credits amount)
+        )
+        (map-set merchants merchant
+            (merge merchant-data { total-credits-redeemed: new-total-redeemed })
+        )
+        (ok amount)
+    )
+)
+
+(define-public (set-exchange-rate
+        (to-merchant principal)
+        (rate uint)
+    )
+    (begin
+        (asserts! (is-some (map-get? merchants tx-sender)) ERR_MERCHANT_NOT_FOUND)
+        (asserts! (is-some (map-get? merchants to-merchant))
+            ERR_MERCHANT_NOT_FOUND
+        )
+        (asserts! (> rate u0) ERR_INVALID_EXCHANGE_RATE)
+        (map-set exchange-rates {
+            from-merchant: tx-sender,
+            to-merchant: to-merchant,
+        }
+            rate
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-user-credits
+        (merchant principal)
+        (user principal)
+    )
+    (default-to u0
+        (map-get? merchant-credits {
+            merchant: merchant,
+            user: user,
+        })
+    )
+)
+
+(define-read-only (get-merchant-info (merchant principal))
+    (map-get? merchants merchant)
+)
+
+(define-read-only (get-exchange-rate
+        (from-merchant principal)
+        (to-merchant principal)
+    )
+    (default-to u100
+        (map-get? exchange-rates {
+            from-merchant: from-merchant,
+            to-merchant: to-merchant,
+        })
+    )
+)
+
+(define-public (toggle-merchant-status (merchant principal))
+    (let ((merchant-data (unwrap! (map-get? merchants merchant) ERR_MERCHANT_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (var-get platform-owner))
+            ERR_NOT_MERCHANT_OWNER
+        )
+        (map-set merchants merchant
+            (merge merchant-data { active: (not (get active merchant-data)) })
+        )
+        (ok true)
+    )
 )
