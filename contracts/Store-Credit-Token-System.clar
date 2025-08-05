@@ -691,3 +691,205 @@
         (ok true)
     )
 )
+
+(define-constant ERR_POOL_NOT_FOUND (err u300))
+(define-constant ERR_POOL_ALREADY_EXISTS (err u301))
+(define-constant ERR_NOT_POOL_MEMBER (err u302))
+(define-constant ERR_INSUFFICIENT_POOL_BALANCE (err u303))
+(define-constant ERR_POOL_INACTIVE (err u304))
+
+(define-data-var pool-counter uint u0)
+
+(define-map credit-pools
+    uint
+    {
+        creator: principal,
+        merchant: principal,
+        total-balance: uint,
+        active: bool,
+        created-at: uint,
+    }
+)
+
+(define-map pool-members
+    {
+        pool-id: uint,
+        member: principal,
+    }
+    {
+        contributed: uint,
+        can-spend: bool,
+    }
+)
+
+(define-public (create-credit-pool
+        (merchant principal)
+        (initial-contribution uint)
+    )
+    (let (
+            (pool-id (+ (var-get pool-counter) u1))
+            (user-credits (default-to u0
+                (map-get? merchant-credits {
+                    merchant: merchant,
+                    user: tx-sender,
+                })
+            ))
+        )
+        (asserts! (is-some (map-get? merchants merchant)) ERR_MERCHANT_NOT_FOUND)
+        (asserts! (>= user-credits initial-contribution) ERR_INSUFFICIENT_CREDITS)
+        (map-set credit-pools pool-id {
+            creator: tx-sender,
+            merchant: merchant,
+            total-balance: initial-contribution,
+            active: true,
+            created-at: stacks-block-height,
+        })
+        (map-set pool-members {
+            pool-id: pool-id,
+            member: tx-sender,
+        } {
+            contributed: initial-contribution,
+            can-spend: true,
+        })
+        (map-set merchant-credits {
+            merchant: merchant,
+            user: tx-sender,
+        }
+            (- user-credits initial-contribution)
+        )
+        (var-set pool-counter pool-id)
+        (ok pool-id)
+    )
+)
+
+(define-public (contribute-to-pool
+        (pool-id uint)
+        (amount uint)
+    )
+    (let (
+            (pool-data (unwrap! (map-get? credit-pools pool-id) ERR_POOL_NOT_FOUND))
+            (merchant (get merchant pool-data))
+            (user-credits (default-to u0
+                (map-get? merchant-credits {
+                    merchant: merchant,
+                    user: tx-sender,
+                })
+            ))
+            (existing-member (map-get? pool-members {
+                pool-id: pool-id,
+                member: tx-sender,
+            }))
+            (current-contribution (match existing-member
+                member-data (get contributed member-data)
+                u0
+            ))
+        )
+        (asserts! (get active pool-data) ERR_POOL_INACTIVE)
+        (asserts! (>= user-credits amount) ERR_INSUFFICIENT_CREDITS)
+        (map-set pool-members {
+            pool-id: pool-id,
+            member: tx-sender,
+        } {
+            contributed: (+ current-contribution amount),
+            can-spend: true,
+        })
+        (map-set credit-pools pool-id
+            (merge pool-data { total-balance: (+ (get total-balance pool-data) amount) })
+        )
+        (map-set merchant-credits {
+            merchant: merchant,
+            user: tx-sender,
+        }
+            (- user-credits amount)
+        )
+        (ok amount)
+    )
+)
+
+(define-public (spend-from-pool
+        (pool-id uint)
+        (amount uint)
+    )
+    (let (
+            (pool-data (unwrap! (map-get? credit-pools pool-id) ERR_POOL_NOT_FOUND))
+            (member-data (unwrap!
+                (map-get? pool-members {
+                    pool-id: pool-id,
+                    member: tx-sender,
+                })
+                ERR_NOT_POOL_MEMBER
+            ))
+            (merchant (get merchant pool-data))
+            (merchant-data (unwrap! (map-get? merchants merchant) ERR_MERCHANT_NOT_FOUND))
+        )
+        (asserts! (get active pool-data) ERR_POOL_INACTIVE)
+        (asserts! (get can-spend member-data) ERR_NOT_POOL_MEMBER)
+        (asserts! (>= (get total-balance pool-data) amount)
+            ERR_INSUFFICIENT_POOL_BALANCE
+        )
+        (asserts! (get active merchant-data) ERR_MERCHANT_NOT_FOUND)
+        (map-set credit-pools pool-id
+            (merge pool-data { total-balance: (- (get total-balance pool-data) amount) })
+        )
+        (map-set merchants merchant
+            (merge merchant-data { total-credits-redeemed: (+ (get total-credits-redeemed merchant-data) amount) })
+        )
+        (ok amount)
+    )
+)
+
+(define-public (set-spending-permission
+        (pool-id uint)
+        (member principal)
+        (can-spend bool)
+    )
+    (let (
+            (pool-data (unwrap! (map-get? credit-pools pool-id) ERR_POOL_NOT_FOUND))
+            (member-data (unwrap!
+                (map-get? pool-members {
+                    pool-id: pool-id,
+                    member: member,
+                })
+                ERR_NOT_POOL_MEMBER
+            ))
+        )
+        (asserts! (is-eq tx-sender (get creator pool-data))
+            ERR_NOT_MERCHANT_OWNER
+        )
+        (map-set pool-members {
+            pool-id: pool-id,
+            member: member,
+        }
+            (merge member-data { can-spend: can-spend })
+        )
+        (ok can-spend)
+    )
+)
+
+(define-public (deactivate-pool (pool-id uint))
+    (let ((pool-data (unwrap! (map-get? credit-pools pool-id) ERR_POOL_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get creator pool-data))
+            ERR_NOT_MERCHANT_OWNER
+        )
+        (map-set credit-pools pool-id (merge pool-data { active: false }))
+        (ok true)
+    )
+)
+
+(define-read-only (get-pool-info (pool-id uint))
+    (map-get? credit-pools pool-id)
+)
+
+(define-read-only (get-pool-member-info
+        (pool-id uint)
+        (member principal)
+    )
+    (map-get? pool-members {
+        pool-id: pool-id,
+        member: member,
+    })
+)
+
+(define-read-only (get-total-pools)
+    (var-get pool-counter)
+)
