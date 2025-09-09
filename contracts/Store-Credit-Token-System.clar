@@ -893,3 +893,223 @@
 (define-read-only (get-total-pools)
     (var-get pool-counter)
 )
+
+(define-constant ERR_STAKE_NOT_FOUND (err u400))
+(define-constant ERR_STAKE_NOT_MATURE (err u401))
+(define-constant ERR_INVALID_STAKE_DURATION (err u402))
+(define-constant ERR_STAKE_ALREADY_CLAIMED (err u403))
+(define-constant ERR_INSUFFICIENT_STAKE_BALANCE (err u404))
+
+(define-data-var stake-counter uint u0)
+(define-data-var total-staked-amount uint u0)
+
+(define-map stake-tiers
+    uint
+    {
+        min-duration-blocks: uint,
+        annual-rate: uint,
+    }
+)
+
+(define-map user-stakes
+    {
+        user: principal,
+        stake-id: uint,
+    }
+    {
+        amount: uint,
+        start-block: uint,
+        duration-blocks: uint,
+        tier: uint,
+        claimed: bool,
+    }
+)
+
+(define-map user-stake-counter
+    principal
+    uint
+)
+
+(define-private (initialize-stake-tiers)
+    (begin
+        (map-set stake-tiers u1 {
+            min-duration-blocks: u1440,
+            annual-rate: u500,
+        })
+        (map-set stake-tiers u2 {
+            min-duration-blocks: u4320,
+            annual-rate: u800,
+        })
+        (map-set stake-tiers u3 {
+            min-duration-blocks: u8640,
+            annual-rate: u1200,
+        })
+        true
+    )
+)
+
+(initialize-stake-tiers)
+(define-public (stake-credits
+        (amount uint)
+        (duration-blocks uint)
+    )
+    (let (
+            (user-balance (ft-get-balance store-credit tx-sender))
+            (stake-counter-value (+ (var-get stake-counter) u1))
+            (user-counter (default-to u0 (map-get? user-stake-counter tx-sender)))
+            (new-user-stake-id (+ user-counter u1))
+            (tier (get-stake-tier duration-blocks))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= user-balance amount) ERR_INSUFFICIENT_BALANCE)
+        (asserts! (> duration-blocks u0) ERR_INVALID_STAKE_DURATION)
+        (asserts! (> tier u0) ERR_INVALID_STAKE_DURATION)
+        (try! (ft-burn? store-credit amount tx-sender))
+        (map-set user-stakes {
+            user: tx-sender,
+            stake-id: new-user-stake-id,
+        } {
+            amount: amount,
+            start-block: stacks-block-height,
+            duration-blocks: duration-blocks,
+            tier: tier,
+            claimed: false,
+        })
+        (map-set user-stake-counter tx-sender new-user-stake-id)
+        (var-set stake-counter stake-counter-value)
+        (var-set total-staked-amount (+ (var-get total-staked-amount) amount))
+        (ok new-user-stake-id)
+    )
+)
+
+(define-public (claim-stake (stake-id uint))
+    (let (
+            (stake-key {
+                user: tx-sender,
+                stake-id: stake-id,
+            })
+            (stake-data (unwrap! (map-get? user-stakes stake-key) ERR_STAKE_NOT_FOUND))
+            (current-block stacks-block-height)
+            (maturity-block (+ (get start-block stake-data) (get duration-blocks stake-data)))
+            (yield-amount (calculate-yield-amount stake-data))
+            (total-amount (+ (get amount stake-data) yield-amount))
+        )
+        (asserts! (not (get claimed stake-data)) ERR_STAKE_ALREADY_CLAIMED)
+        (asserts! (>= current-block maturity-block) ERR_STAKE_NOT_MATURE)
+        (map-set user-stakes stake-key (merge stake-data { claimed: true }))
+        (try! (ft-mint? store-credit total-amount tx-sender))
+        (var-set total-staked-amount
+            (- (var-get total-staked-amount) (get amount stake-data))
+        )
+        (ok total-amount)
+    )
+)
+
+(define-public (emergency-unstake (stake-id uint))
+    (let (
+            (stake-key {
+                user: tx-sender,
+                stake-id: stake-id,
+            })
+            (stake-data (unwrap! (map-get? user-stakes stake-key) ERR_STAKE_NOT_FOUND))
+            (penalty-rate u2000)
+            (penalty-amount (/ (* (get amount stake-data) penalty-rate) u10000))
+            (return-amount (- (get amount stake-data) penalty-amount))
+        )
+        (asserts! (not (get claimed stake-data)) ERR_STAKE_ALREADY_CLAIMED)
+        (map-set user-stakes stake-key (merge stake-data { claimed: true }))
+        (try! (ft-mint? store-credit return-amount tx-sender))
+        (var-set total-staked-amount
+            (- (var-get total-staked-amount) (get amount stake-data))
+        )
+        (ok return-amount)
+    )
+)
+
+(define-private (get-stake-tier (duration-blocks uint))
+    (if (>= duration-blocks u8640)
+        u3
+        (if (>= duration-blocks u4320)
+            u2
+            (if (>= duration-blocks u1440)
+                u1
+                u0
+            )
+        )
+    )
+)
+
+(define-private (calculate-yield-amount (stake-data {
+    amount: uint,
+    start-block: uint,
+    duration-blocks: uint,
+    tier: uint,
+    claimed: bool,
+}))
+    (let (
+            (tier-info (unwrap-panic (map-get? stake-tiers (get tier stake-data))))
+            (annual-rate (get annual-rate tier-info))
+            (blocks-per-year u52560)
+            (yield-rate (/ (* annual-rate (get duration-blocks stake-data)) blocks-per-year))
+        )
+        (/ (* (get amount stake-data) yield-rate) u10000)
+    )
+)
+
+(define-read-only (get-stake-info
+        (user principal)
+        (stake-id uint)
+    )
+    (map-get? user-stakes {
+        user: user,
+        stake-id: stake-id,
+    })
+)
+
+(define-read-only (calculate-potential-yield
+        (amount uint)
+        (duration-blocks uint)
+    )
+    (let (
+            (tier (get-stake-tier duration-blocks))
+            (tier-info (map-get? stake-tiers tier))
+        )
+        (match tier-info
+            tier-data (let (
+                    (annual-rate (get annual-rate tier-data))
+                    (blocks-per-year u52560)
+                    (yield-rate (/ (* annual-rate duration-blocks) blocks-per-year))
+                )
+                (ok (/ (* amount yield-rate) u10000))
+            )
+            ERR_INVALID_STAKE_DURATION
+        )
+    )
+)
+
+(define-read-only (is-stake-mature
+        (user principal)
+        (stake-id uint)
+    )
+    (match (map-get? user-stakes {
+        user: user,
+        stake-id: stake-id,
+    })
+        stake-data (let ((maturity-block (+ (get start-block stake-data) (get duration-blocks stake-data))))
+            (>= stacks-block-height maturity-block)
+        )
+        false
+    )
+)
+
+(define-read-only (get-stake-tier-info (tier uint))
+    (map-get? stake-tiers tier)
+)
+
+(define-read-only (get-total-staked)
+    (var-get total-staked-amount)
+)
+
+(define-read-only (get-user-stake-count (user principal))
+    (default-to u0 (map-get? user-stake-counter user))
+)
