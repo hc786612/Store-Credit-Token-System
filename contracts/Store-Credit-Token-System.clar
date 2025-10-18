@@ -1113,3 +1113,230 @@
 (define-read-only (get-user-stake-count (user principal))
     (default-to u0 (map-get? user-stake-counter user))
 )
+
+(define-constant ERR_VOUCHER_NOT_FOUND (err u500))
+(define-constant ERR_VOUCHER_ALREADY_REDEEMED (err u501))
+(define-constant ERR_VOUCHER_EXPIRED (err u502))
+(define-constant ERR_VOUCHER_CODE_EXISTS (err u503))
+(define-constant ERR_CANNOT_REDEEM_OWN_VOUCHER (err u504))
+
+(define-data-var voucher-counter uint u0)
+(define-data-var total-vouchers-created uint u0)
+(define-data-var total-vouchers-redeemed uint u0)
+
+(define-map credit-vouchers
+    (buff 32)
+    {
+        creator: principal,
+        amount: uint,
+        created-at: uint,
+        expires-at: uint,
+        redeemed: bool,
+        redeemed-by: (optional principal),
+        redeemed-at: (optional uint),
+        merchant: (optional principal),
+    }
+)
+
+(define-map user-voucher-count
+    principal
+    uint
+)
+
+(define-public (create-voucher
+        (voucher-code (buff 32))
+        (amount uint)
+        (validity-blocks uint)
+        (merchant (optional principal))
+    )
+    (let (
+            (user-balance (ft-get-balance store-credit tx-sender))
+            (current-block stacks-block-height)
+            (expiry-block (+ current-block validity-blocks))
+            (user-count (default-to u0 (map-get? user-voucher-count tx-sender)))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (> validity-blocks u0) ERR_INVALID_EXPIRY)
+        (asserts! (>= user-balance amount) ERR_INSUFFICIENT_BALANCE)
+        (asserts! (is-none (map-get? credit-vouchers voucher-code))
+            ERR_VOUCHER_CODE_EXISTS
+        )
+        (match merchant
+            merchant-principal (asserts! (is-some (map-get? merchants merchant-principal))
+                ERR_MERCHANT_NOT_FOUND
+            )
+            true
+        )
+        (try! (ft-burn? store-credit amount tx-sender))
+        (map-set credit-vouchers voucher-code {
+            creator: tx-sender,
+            amount: amount,
+            created-at: current-block,
+            expires-at: expiry-block,
+            redeemed: false,
+            redeemed-by: none,
+            redeemed-at: none,
+            merchant: merchant,
+        })
+        (map-set user-voucher-count tx-sender (+ user-count u1))
+        (var-set voucher-counter (+ (var-get voucher-counter) u1))
+        (var-set total-vouchers-created (+ (var-get total-vouchers-created) u1))
+        (ok voucher-code)
+    )
+)
+
+(define-public (redeem-voucher (voucher-code (buff 32)))
+    (let (
+            (voucher-data (unwrap! (map-get? credit-vouchers voucher-code)
+                ERR_VOUCHER_NOT_FOUND
+            ))
+            (current-block stacks-block-height)
+            (voucher-amount (get amount voucher-data))
+        )
+        (asserts! (not (get redeemed voucher-data)) ERR_VOUCHER_ALREADY_REDEEMED)
+        (asserts! (< current-block (get expires-at voucher-data))
+            ERR_VOUCHER_EXPIRED
+        )
+        (asserts! (not (is-eq tx-sender (get creator voucher-data)))
+            ERR_CANNOT_REDEEM_OWN_VOUCHER
+        )
+        (map-set credit-vouchers voucher-code
+            (merge voucher-data {
+                redeemed: true,
+                redeemed-by: (some tx-sender),
+                redeemed-at: (some current-block),
+            })
+        )
+        (match (get merchant voucher-data)
+            merchant-principal (begin
+                (let ((current-credits (default-to u0
+                        (map-get? merchant-credits {
+                            merchant: merchant-principal,
+                            user: tx-sender,
+                        })
+                    )))
+                    (map-set merchant-credits {
+                        merchant: merchant-principal,
+                        user: tx-sender,
+                    }
+                        (+ current-credits voucher-amount)
+                    )
+                    (var-set total-vouchers-redeemed
+                        (+ (var-get total-vouchers-redeemed) u1)
+                    )
+                    (ok voucher-amount)
+                )
+            )
+            (begin
+                (try! (ft-mint? store-credit voucher-amount tx-sender))
+                (var-set total-vouchers-redeemed
+                    (+ (var-get total-vouchers-redeemed) u1)
+                )
+                (ok voucher-amount)
+            )
+        )
+    )
+)
+
+(define-public (cancel-voucher (voucher-code (buff 32)))
+    (let (
+            (voucher-data (unwrap! (map-get? credit-vouchers voucher-code)
+                ERR_VOUCHER_NOT_FOUND
+            ))
+            (current-block stacks-block-height)
+        )
+        (asserts! (is-eq tx-sender (get creator voucher-data)) ERR_UNAUTHORIZED)
+        (asserts! (not (get redeemed voucher-data)) ERR_VOUCHER_ALREADY_REDEEMED)
+        (map-set credit-vouchers voucher-code
+            (merge voucher-data {
+                redeemed: true,
+                redeemed-by: (some tx-sender),
+                redeemed-at: (some current-block),
+            })
+        )
+        (try! (ft-mint? store-credit (get amount voucher-data) tx-sender))
+        (ok (get amount voucher-data))
+    )
+)
+
+(define-public (batch-create-vouchers
+        (vouchers (list 10 {
+            code: (buff 32),
+            amount: uint,
+        }))
+        (validity-blocks uint)
+        (merchant (optional principal))
+    )
+    (let ((user-balance (ft-get-balance store-credit tx-sender)))
+        (asserts! (> validity-blocks u0) ERR_INVALID_EXPIRY)
+        (match merchant
+            merchant-principal (asserts! (is-some (map-get? merchants merchant-principal))
+                ERR_MERCHANT_NOT_FOUND
+            )
+            true
+        )
+        (fold batch-create-vouchers-helper vouchers
+            (ok {
+                total-amount: u0,
+                validity-blocks: validity-blocks,
+                merchant: merchant,
+                user-balance: user-balance,
+            })
+        )
+    )
+)
+
+(define-private (batch-create-vouchers-helper
+        (voucher-item {
+            code: (buff 32),
+            amount: uint,
+        })
+        (prev-result (response {
+            total-amount: uint,
+            validity-blocks: uint,
+            merchant: (optional principal),
+            user-balance: uint,
+        }
+            uint
+        ))
+    )
+    (match prev-result
+        success-data (let ((new-total (+ (get total-amount success-data) (get amount voucher-item))))
+            (asserts! (>= (get user-balance success-data) new-total)
+                ERR_INSUFFICIENT_BALANCE
+            )
+            (try! (create-voucher (get code voucher-item) (get amount voucher-item)
+                (get validity-blocks success-data)
+                (get merchant success-data)
+            ))
+            (ok (merge success-data { total-amount: new-total }))
+        )
+        error (err error)
+    )
+)
+
+(define-read-only (get-voucher-info (voucher-code (buff 32)))
+    (map-get? credit-vouchers voucher-code)
+)
+
+(define-read-only (is-voucher-valid (voucher-code (buff 32)))
+    (match (map-get? credit-vouchers voucher-code)
+        voucher-data (and
+            (not (get redeemed voucher-data))
+            (< stacks-block-height (get expires-at voucher-data))
+        )
+        false
+    )
+)
+
+(define-read-only (get-user-voucher-count (user principal))
+    (default-to u0 (map-get? user-voucher-count user))
+)
+
+(define-read-only (get-voucher-stats)
+    {
+        total-created: (var-get total-vouchers-created),
+        total-redeemed: (var-get total-vouchers-redeemed),
+        total-active: (- (var-get total-vouchers-created) (var-get total-vouchers-redeemed)),
+    }
+)
