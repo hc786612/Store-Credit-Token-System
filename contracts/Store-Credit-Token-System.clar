@@ -1340,3 +1340,147 @@
         total-active: (- (var-get total-vouchers-created) (var-get total-vouchers-redeemed)),
     }
 )
+
+(define-read-only (get-user-portfolio
+        (user principal)
+        (vendor principal)
+        (merchant principal)
+    )
+    (let (
+            (token-balance (ft-get-balance store-credit user))
+            (vendor-credit (match (map-get? vendor-credits {
+                vendor: vendor,
+                holder: user,
+            })
+                credit-info (get amount credit-info)
+                u0
+            ))
+            (merchant-credit (default-to u0
+                (map-get? merchant-credits {
+                    merchant: merchant,
+                    user: user,
+                })
+            ))
+            (voucher-count (default-to u0 (map-get? user-voucher-count user)))
+            (stake-count (default-to u0 (map-get? user-stake-counter user)))
+        )
+        {
+            token-balance: token-balance,
+            vendor-credit: vendor-credit,
+            merchant-credit: merchant-credit,
+            voucher-count: voucher-count,
+            stake-count: stake-count,
+        }
+    )
+)
+
+(define-constant ERR_INSUFFICIENT_ALLOWANCE (err u600))
+
+(define-map credit-allowances
+    {
+        owner: principal,
+        spender: principal,
+        vendor: principal,
+    }
+    uint
+)
+
+(define-read-only (get-credit-allowance
+        (owner principal)
+        (spender principal)
+        (vendor principal)
+    )
+    (default-to u0
+        (map-get? credit-allowances {
+            owner: owner,
+            spender: spender,
+            vendor: vendor,
+        })
+    )
+)
+
+(define-public (approve-credit-spender
+        (spender principal)
+        (vendor principal)
+        (amount uint)
+    )
+    (begin
+        (asserts! (not (is-eq tx-sender spender)) ERR_INVALID_PRINCIPAL)
+        (asserts! (is-some (map-get? vendors vendor)) ERR_VENDOR_NOT_FOUND)
+        (map-set credit-allowances {
+            owner: tx-sender,
+            spender: spender,
+            vendor: vendor,
+        }
+            amount
+        )
+        (ok amount)
+    )
+)
+
+(define-public (redeem-credit-from
+        (owner principal)
+        (vendor principal)
+        (amount uint)
+    )
+    (let (
+            (spender tx-sender)
+            (current-block stacks-block-height)
+            (credit-info (unwrap!
+                (map-get? vendor-credits {
+                    vendor: vendor,
+                    holder: owner,
+                })
+                ERR_VENDOR_NOT_FOUND
+            ))
+            (metadata (default-to {
+                last-activity: u0,
+                redemption-count: u0,
+            }
+                (map-get? credit-metadata {
+                    vendor: vendor,
+                    holder: owner,
+                })
+            ))
+            (vendor-info (unwrap! (map-get? vendors vendor) ERR_VENDOR_NOT_FOUND))
+            (allowance (default-to u0
+                (map-get? credit-allowances {
+                    owner: owner,
+                    spender: spender,
+                    vendor: vendor,
+                })
+            ))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= allowance amount) ERR_INSUFFICIENT_ALLOWANCE)
+        (asserts! (>= (get amount credit-info) amount) ERR_INSUFFICIENT_BALANCE)
+        (asserts! (< current-block (get expires-at credit-info))
+            ERR_CREDIT_EXPIRED
+        )
+        (asserts! (get active vendor-info) ERR_UNAUTHORIZED)
+        (try! (ft-burn? store-credit amount owner))
+        (map-set vendor-credits {
+            vendor: vendor,
+            holder: owner,
+        }
+            (merge credit-info { amount: (- (get amount credit-info) amount) })
+        )
+        (map-set credit-metadata {
+            vendor: vendor,
+            holder: owner,
+        }
+            (merge metadata {
+                last-activity: current-block,
+                redemption-count: (+ (get redemption-count metadata) u1),
+            })
+        )
+        (map-set credit-allowances {
+            owner: owner,
+            spender: spender,
+            vendor: vendor,
+        }
+            (- allowance amount)
+        )
+        (ok amount)
+    )
+)
